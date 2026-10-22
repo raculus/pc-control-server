@@ -1,10 +1,42 @@
+name: pc-control-server
 services:
-  pc-control:
-    image: raculus/pc-control:latest
-    container_name: pc-control
-    restart: always
-    network_mode: host
-    environment:
-      - PORT=3003
-    volumes:
-      - /DATA/AppData/pc-controller/data:/app/data
+    pc-control:
+        build:
+            context: /home/han/pc-control-server
+            dockerfile: Dockerfile
+        cpu_shares: 90
+        command: []
+        container_name: pc-control
+        deploy:
+            resources:
+                limits:
+                    memory: "1932525568"
+        environment:
+            LOG_LEVEL: INFO
+            PORT: "3003"
+        hostname: pc-control
+        image: raculus/pc-control:latest
+        labels:
+            icon: https://github.com/raculus/pc-control-server/blob/main/public/icon.png?raw=true
+        network_mode: host
+        restart: always
+        volumes:
+            - type: bind
+              source: /DATA/AppData/pc-controller/data
+              target: /app/data
+              bind:
+                create_host_path: true
+networks:
+    default:
+        name: pc-control-server_default
+x-casaos:
+    author: self
+    category: self
+    hostname: ""
+    icon: https://github.com/raculus/pc-control-server/blob/main/public/icon.png?raw=true
+    index: /
+    is_uncontrolled: false
+    port_map: "3003"
+    scheme: http
+    title:
+        custom: PC Control
