@@ -38,6 +38,35 @@ const logger = {
   }
 };
 
+// 로그 레벨 정의
+const LOG_LEVELS = { DEBUG: 0, INFO: 1, WARN: 2, ERROR: 3, NONE: 4 };
+
+// 기본 로그 레벨 설정 (환경변수 LOG_LEVEL이 없으면 INFO)
+const CURRENT_LOG_LEVEL = LOG_LEVELS[process.env.LOG_LEVEL?.toUpperCase()] ?? LOG_LEVELS.INFO;
+
+const logger = {
+  debug: (...args) => {
+    if (CURRENT_LOG_LEVEL <= LOG_LEVELS.DEBUG) {
+      console.log(`[${getKSTISOString()}] [DEBUG]`, ...args);
+    }
+  },
+  info: (...args) => {
+    if (CURRENT_LOG_LEVEL <= LOG_LEVELS.INFO) {
+      console.log(`[${getKSTISOString()}] [INFO]`, ...args);
+    }
+  },
+  warn: (...args) => {
+    if (CURRENT_LOG_LEVEL <= LOG_LEVELS.WARN) {
+      console.warn(`[${getKSTISOString()}] [WARN]`, ...args);
+    }
+  },
+  error: (...args) => {
+    if (CURRENT_LOG_LEVEL <= LOG_LEVELS.ERROR) {
+      console.error(`[${getKSTISOString()}] [ERROR]`, ...args);
+    }
+  }
+};
+
 const app = express();
 app.use(express.json());
 app.use(express.urlencoded({ extended: true }));
@@ -352,6 +381,9 @@ function getArpTable() {
       const arpMap = new Map();
       const lines = stdout.split('\n');
       const ipMacRegex = /((?:\d{1,3}\.){3}\d{1,3})\s+([0-9a-fa-f]{2}[:-][0-9a-fa-f]{2}[:-][0-9a-fa-f]{2}[:-][0-9a-fa-f]{2}[:-][0-9a-fa-f]{2}[:-][0-9a-fa-f]{2})/i;
+      const arpMap = new Map();
+      const lines = stdout.split('\n');
+      const ipMacRegex = /((?:\d{1,3}\.){3}\d{1,3})\s+([0-9a-fa-f]{2}[:-][0-9a-fa-f]{2}[:-][0-9a-fa-f]{2}[:-][0-9a-fa-f]{2}[:-][0-9a-fa-f]{2}[:-][0-9a-fa-f]{2})/i;
 
       lines.forEach(line => {
         const match = line.match(ipMacRegex);
@@ -457,7 +489,18 @@ async function checkNetworkStatus() {
         }
 
         const totalRemaining = pc.remaining_seconds + (pc.bonus_seconds || 0);
+        const totalRemaining = pc.remaining_seconds + (pc.bonus_seconds || 0);
 
+        if (pc.is_online === 0) {
+          pc.is_online = 1;
+          pc.last_seen = kstNow;
+          pc.last_booted_at = kstNow;
+          logger.info(`[상태 변경] ${pc.name} 온라인 감지 (${currentIp})`);
+          addLog(pc, 'PING', `온라인 감지 (${currentIp})`);
+        } else {
+          pc.is_online = 1;
+          pc.last_seen = kstNow;
+        }
         if (pc.is_online === 0) {
           pc.is_online = 1;
           pc.last_seen = kstNow;
@@ -480,7 +523,32 @@ async function checkNetworkStatus() {
         } else {
           pc.ssh_failed = false;
         }
+        const sshOk = await checkSshPort(currentIp);
+        if (!sshOk) {
+          if (!pc.ssh_failed) {
+            pc.ssh_failed = true;
+            logger.warn(`[SSH 실패] ${pc.name} (${currentIp}) 22번 포트 응답 없음`);
+            addLog(pc, 'PING', `Ping은 도달하나 SSH(22) 접속 실패`);
+            sendDiscordWebhook(webhookUrl, pc.name, currentIp, `Ping 응답은 정상이지만 SSH(Port 22) 응답이 없습니다.`);
+          }
+        } else {
+          pc.ssh_failed = false;
+        }
 
+        if (totalRemaining === 0) {
+          logger.info(`[시간 소진] ${pc.name} 원격 종료 명령 전송`);
+          addLog(pc, 'SHUTDOWN', `시간 소진으로 인한 원격 종료`);
+          shutdownPCviaSSH(currentIp, pc.ssh_user, pc.ssh_password, pc);
+        }
+      } else {
+        if (pc.is_online === 1) {
+          logger.info(`[상태 변경] ${pc.name} 오프라인 전환`);
+          addLog(pc, 'PING', `오프라인 전환`);
+        }
+        pc.is_online = 0;
+        pc.ssh_failed = false;
+      }
+    }
         if (totalRemaining === 0) {
           logger.info(`[시간 소진] ${pc.name} 원격 종료 명령 전송`);
           addLog(pc, 'SHUTDOWN', `시간 소진으로 인한 원격 종료`);
