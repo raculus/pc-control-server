@@ -2,11 +2,41 @@ const express = require('express');
 const session = require('express-session');
 const path = require('path');
 const fs = require('fs');
+const os = require('os');
 const https = require('https');
 const net = require('net');
 const { exec } = require('child_process');
 const { Client } = require('ssh2');
 const db = require('./database');
+
+// 로그 레벨 정의
+const LOG_LEVELS = { DEBUG: 0, INFO: 1, WARN: 2, ERROR: 3, NONE: 4 };
+
+// 기본 로그 레벨 설정 (환경변수 LOG_LEVEL이 없으면 INFO)
+const CURRENT_LOG_LEVEL = LOG_LEVELS[process.env.LOG_LEVEL?.toUpperCase()] ?? LOG_LEVELS.INFO;
+
+const logger = {
+  debug: (...args) => {
+    if (CURRENT_LOG_LEVEL <= LOG_LEVELS.DEBUG) {
+      console.log(`[${getKSTISOString()}] [DEBUG]`, ...args);
+    }
+  },
+  info: (...args) => {
+    if (CURRENT_LOG_LEVEL <= LOG_LEVELS.INFO) {
+      console.log(`[${getKSTISOString()}] [INFO]`, ...args);
+    }
+  },
+  warn: (...args) => {
+    if (CURRENT_LOG_LEVEL <= LOG_LEVELS.WARN) {
+      console.warn(`[${getKSTISOString()}] [WARN]`, ...args);
+    }
+  },
+  error: (...args) => {
+    if (CURRENT_LOG_LEVEL <= LOG_LEVELS.ERROR) {
+      console.error(`[${getKSTISOString()}] [ERROR]`, ...args);
+    }
+  }
+};
 
 const app = express();
 app.use(express.json());
@@ -28,6 +58,12 @@ function getKSTISOString() {
   return kst.toISOString().replace('T', ' ').substring(0, 19);
 }
 
+function getKSTDateString(offsetMs = 0) {
+  const now = new Date(Date.now() + offsetMs);
+  const kst = new Date(now.getTime() + (9 * 60 * 60 * 1000));
+  return kst.toISOString().substring(0, 10); // YYYY-MM-DD
+}
+
 // 로그 생성 헬퍼 함수 (최대 50개 보관)
 function addLog(pc, type, message) {
   if (!pc.logs) pc.logs = [];
@@ -39,18 +75,60 @@ function addLog(pc, type, message) {
   if (pc.logs.length > 50) pc.logs.pop();
 }
 
-// 디스코드 웹훅 전송 함수
-function sendDiscordWebhook(webhookUrl, pcName, ip, message) {
+// 로컬 IPv4 기준 서브넷(/24) 프리픽스 자동 감지
+function detectSubnetPrefix(fallbackPrefix = '192.168.1') {
+  const interfaces = os.networkInterfaces();
+  const candidates = [];
+
+  for (const [ifName, addrs] of Object.entries(interfaces)) {
+    if (!addrs) continue;
+
+    for (const addr of addrs) {
+      if (addr.family !== 'IPv4' || addr.internal) continue;
+
+      const octets = addr.address.split('.');
+      if (octets.length !== 4) continue;
+
+      const prefix3 = `${octets[0]}.${octets[1]}.${octets[2]}`;
+      const isPrivateLan =
+        prefix3.startsWith('192.168.') ||
+        addr.address.startsWith('10.') ||
+        /^172\.(1[6-9]|2\d|3[0-1])\./.test(addr.address);
+
+      candidates.push({
+        ifName,
+        address: addr.address,
+        prefix3,
+        isPrivateLan
+      });
+    }
+  }
+
+  const preferred192 = candidates.find(c => c.prefix3.startsWith('192.168.'));
+  const preferredPrivate = candidates.find(c => c.isPrivateLan);
+  const chosen = preferred192 || preferredPrivate || candidates[0];
+
+  return chosen ? chosen.prefix3 : fallbackPrefix;
+}
+
+// 디스코드 웹훅 전송 함수 (유연한 알림 옵션 지원)
+function sendDiscordWebhook(webhookUrl, pcName, ip, message, options = {}) {
   if (!webhookUrl) return;
+
+  const {
+    content = '**[경고] PC SSH 접속 실패 알림**',
+    title = `PC: ${pcName} (${ip || 'IP 미확인'})`,
+    color = 15158332 // Red
+  } = options;
 
   const payload = JSON.stringify({
     username: "PC 모니터링 알림",
     avatar_url: "https://github.com/raculus/pc-control-server/blob/main/public/icon.png?raw=true",
-    content: `**[경고] PC SSH 접속 실패 알림**`,
+    content,
     embeds: [{
-      title: `PC: ${pcName} (${ip})`,
+      title,
       description: message,
-      color: 15158332, // Red
+      color,
       timestamp: new Date().toISOString()
     }]
   });
@@ -78,7 +156,7 @@ function sendDiscordWebhook(webhookUrl, pcName, ip, message) {
 // 웹훅 테스트 API
 app.post('/api/admin/webhook/test', checkAuth, (req, res) => {
   const { discord_webhook_url } = req.body;
-  
+
   if (!discord_webhook_url) {
     return res.status(400).json({ success: false, message: '웹훅 URL을 입력해주세요.' });
   }
@@ -87,7 +165,7 @@ app.post('/api/admin/webhook/test', checkAuth, (req, res) => {
     const payload = JSON.stringify({
       username: "PC 모니터링 알림",
       avatar_url: "https://github.com/raculus/pc-control-server/blob/main/public/icon.png?raw=true",
-      content: `✅ **디스코드 웹훅 연동 성공**`,
+      content: `**디스코드 웹훅 연동 성공**`,
       embeds: [{
         title: `연동 성공`,
         description: `디스코드 웹훅이 성공적으로 연동되었습니다.`,
@@ -121,7 +199,6 @@ app.post('/api/admin/webhook/test', checkAuth, (req, res) => {
   }
 });
 
-
 // MAC 주소 기반 남은 시간 조회
 app.get('/api/client/status-by-mac', (req, res) => {
   const mac = req.query.mac;
@@ -142,7 +219,6 @@ app.get('/api/client/status-by-mac', (req, res) => {
     res.json({
       id: pc.id,
       name: pc.name,
-      // remaining_seconds: pc.remaining_seconds,
       remaining_seconds: totalRemaining,
       bonus_seconds: pc.bonus_seconds || 0,
       total_remaining_seconds: totalRemaining,
@@ -155,7 +231,6 @@ app.get('/api/client/status-by-mac', (req, res) => {
     res.status(500).json({ error: 'DB 조회 실패' });
   }
 });
-
 
 // SSH Port(22) 오픈 여부 확인 헬퍼 함수
 function checkSshPort(ip, timeout = 3000) {
@@ -195,17 +270,38 @@ function shutdownPCviaSSH(ip, user, password, pc) {
   });
 }
 
-// 날짜 변경 감지 및 자정 리필
-let lastRefillDate = new Date().toDateString();
+// 날짜 변경 감지, 하루 미차감 알림 및 자정 리필
+let lastRefillDate = getKSTDateString();
 setInterval(() => {
-  const currentDate = new Date().toDateString();
+  const currentDate = getKSTDateString();
   if (currentDate !== lastRefillDate) {
+    const finishedDate = lastRefillDate;
     lastRefillDate = currentDate;
+
     try {
       const store = db.read();
-      const currentDayOfWeek = new Date().getDay();
+      const webhookUrl = store.admin_config ? store.admin_config.discord_webhook_url : '';
+      const currentDayOfWeek = new Date(Date.now() + (9 * 60 * 60 * 1000)).getUTCDay();
 
       store.pcs.forEach((pc) => {
+        if (!pc.deducted_today) {
+          logger.info(`[일일 미차감 알림] ${pc.name} (${finishedDate}) 사용 시간 차감 이력 없음`);
+          addLog(pc, 'TIME_CHANGE', `[${finishedDate}] 하루 동안 사용 시간 차감 없음`);
+          sendDiscordWebhook(
+            webhookUrl,
+            pc.name,
+            pc.ip,
+            `${finishedDate} 하루 동안 사용 시간이 한 번도 차감되지 않았습니다.`,
+            {
+              content: '**[알림] 일일 사용 시간 미차감 안내**',
+              color: 3447003 // Blue
+            }
+          );
+        }
+
+        // 다음 날을 위해 차감 여부 플래그 초기화
+        pc.deducted_today = false;
+
         if (pc.schedules && Array.isArray(pc.schedules)) {
           const todaySchedule = pc.schedules.find(s => s.day_of_week === currentDayOfWeek);
           if (todaySchedule) {
@@ -214,6 +310,7 @@ setInterval(() => {
           }
         }
       });
+
       db.write(store);
     } catch (err) {
       console.error("[Refill Error]", err.message);
@@ -221,108 +318,214 @@ setInterval(() => {
   }
 }, 60000);
 
-// 백그라운드 30초 감시 및 SSH 상태 체크
-setInterval(() => {
-  exec('arp -a', (err, stdout) => {
-    if (err) return;
+// /proc/net/arp 파일 직접 읽기 (리눅스 커널 ARP 캐시 최우선 조회)
+function getArpTable() {
+  return new Promise((resolve) => {
+    if (fs.existsSync('/proc/net/arp')) {
+      try {
+        const content = fs.readFileSync('/proc/net/arp', 'utf-8');
+        const lines = content.split('\n').slice(1);
+        const arpMap = new Map();
 
-    const arpMap = new Map();
-    const lines = stdout.split('\n');
-    const ipMacRegex = /((?:\d{1,3}\.){3}\d{1,3})\s+([0-9a-fa-f]{2}[:-][0-9a-fa-f]{2}[:-][0-9a-fa-f]{2}[:-][0-9a-fa-f]{2}[:-][0-9a-fa-f]{2}[:-][0-9a-fa-f]{2})/i;
+        lines.forEach(line => {
+          const parts = line.trim().split(/\s+/);
+          if (parts.length >= 4) {
+            const ip = parts[0];
+            const flags = parts[2];
+            const mac = parts[3];
 
-    lines.forEach(line => {
-      const match = line.match(ipMacRegex);
-      if (match) {
-        const ip = match[1];
-        const mac = match[2].replace(/-/g, ':').toLowerCase();
-        arpMap.set(mac, ip);
+            if (flags !== '0x0' && mac && mac !== '00:00:00:00:00:00') {
+              const formattedMac = mac.split(':').map(hex => hex.padStart(2, '0')).join(':').toLowerCase();
+              arpMap.set(formattedMac, ip);
+            }
+          }
+        });
+        return resolve(arpMap);
+      } catch (e) {
+        logger.error('[ARP Read Error]', e.message);
       }
+    }
+
+    exec('arp -a', (err, stdout) => {
+      if (err || !stdout) return resolve(new Map());
+
+      const arpMap = new Map();
+      const lines = stdout.split('\n');
+      const ipMacRegex = /((?:\d{1,3}\.){3}\d{1,3})\s+([0-9a-fa-f]{2}[:-][0-9a-fa-f]{2}[:-][0-9a-fa-f]{2}[:-][0-9a-fa-f]{2}[:-][0-9a-fa-f]{2}[:-][0-9a-fa-f]{2})/i;
+
+      lines.forEach(line => {
+        const match = line.match(ipMacRegex);
+        if (match) {
+          const ip = match[1];
+          const mac = match[2].replace(/-/g, ':').toLowerCase();
+          arpMap.set(mac, ip);
+        }
+      });
+      resolve(arpMap);
     });
+  });
+}
 
-    try {
-      const store = db.read();
-      const webhookUrl = store.admin_config ? store.admin_config.discord_webhook_url : '';
+// 서브넷 Ping 스캔 (서브넷 자동 감지 지원)
+function refreshNetworkArp(subnetPrefix = null) {
+  return new Promise((resolve) => {
+    const targetPrefix = subnetPrefix || detectSubnetPrefix('192.168.1');
+    logger.debug(`ARP 갱신 대상 서브넷: ${targetPrefix}.0/24`);
 
-      store.pcs.forEach(async (pc) => {
-        const targetMac = pc.mac.toLowerCase();
-        const currentIp = arpMap.get(targetMac) || pc.ip;
+    const cmd = `command -v fping >/dev/null 2>&1 && fping -g ${targetPrefix}.0/24 -a -q -t 50 || seq 1 254 | xargs -I{} -P 50 ping -c 1 -W 1 ${targetPrefix}.{} >/dev/null 2>&1`;
 
-        if (arpMap.has(targetMac) && currentIp !== pc.ip) {
-          pc.ip = currentIp;
+    exec(cmd, () => {
+      setTimeout(resolve, 1000);
+    });
+  });
+}
+
+// Single IP Ping
+function pingHost(ip) {
+  return new Promise((resolve) => {
+    const pingCmd = process.platform === 'win32'
+      ? `ping -n 1 -w 1000 ${ip}`
+      : `ping -c 1 -W 1 ${ip}`;
+
+    exec(pingCmd, (error) => resolve(!error));
+  });
+}
+
+// 네트워크 스캔 및 상태 점검 메인 함수
+async function checkNetworkStatus() {
+  logger.debug("=== 네트워크 MAC 스캔 및 상태 점검 시작 ===");
+
+  try {
+    const store = db.read();
+    const webhookUrl = store.admin_config ? store.admin_config.discord_webhook_url : '';
+    const detectedSubnet = detectSubnetPrefix('192.168.1');
+
+    logger.debug(`서브넷 Ping 스캔 진행 중 (${detectedSubnet}.1~254)...`);
+    await refreshNetworkArp(detectedSubnet);
+
+    const arpMap = await getArpTable();
+    logger.debug(`ARP 테이블 수집 완료 (감지된 장비 수: ${arpMap.size}개)`);
+
+    for (const pc of store.pcs) {
+      const targetMac = pc.mac.trim().toLowerCase();
+      const detectedIp = arpMap.get(targetMac);
+      let isOnline = false;
+      let currentIp = pc.ip;
+
+      logger.debug(`대상 PC: ${pc.name} (MAC: ${targetMac} | 기존 IP: ${pc.ip})`);
+
+      if (detectedIp) {
+        if (pc.ip !== detectedIp) {
+          logger.info(`[DHCP IP 변동 감지] ${pc.name} (${targetMac}): ${pc.ip} -> ${detectedIp}`);
+          pc.ip = detectedIp;
+          addLog(pc, 'PING', `MAC 추적 IP 자동 변경 (${detectedIp})`);
+        }
+        currentIp = detectedIp;
+        isOnline = await pingHost(currentIp);
+        logger.debug(`Ping (${currentIp}) 결과: ${isOnline ? 'ONLINE' : 'OFFLINE'}`);
+      } else {
+        logger.debug(`MAC(${targetMac}) 네트워크 미감지 (OFFLINE)`);
+        isOnline = false;
+      }
+
+      const kstNow = getKSTISOString();
+
+      if (isOnline) {
+        let deduct = 30;
+        let actuallyDeducted = 0;
+
+        if (pc.remaining_seconds > 0) {
+          if (pc.remaining_seconds >= deduct) {
+            pc.remaining_seconds -= deduct;
+            actuallyDeducted += deduct;
+            deduct = 0;
+          } else {
+            actuallyDeducted += pc.remaining_seconds;
+            deduct -= pc.remaining_seconds;
+            pc.remaining_seconds = 0;
+          }
         }
 
-        const pingCmd = process.platform === 'win32' 
-          ? `ping -n 1 -w 1000 ${currentIp}` 
-          : `ping -c 1 -W 1 ${currentIp}`;
+        if (deduct > 0 && pc.bonus_seconds > 0) {
+          const prevBonus = pc.bonus_seconds;
+          pc.bonus_seconds = Math.max(0, pc.bonus_seconds - deduct);
+          actuallyDeducted += (prevBonus - pc.bonus_seconds);
+        }
 
-        exec(pingCmd, async (error) => {
-          const isOnline = !error ? 1 : 0;
-          const kstNow = getKSTISOString();
+        if (actuallyDeducted > 0) {
+          pc.deducted_today = true;
+        }
 
-          if (isOnline) {
-            let deduct = 30;
+        const totalRemaining = pc.remaining_seconds + (pc.bonus_seconds || 0);
 
-            if (pc.remaining_seconds > 0) {
-              if (pc.remaining_seconds >= deduct) {
-                pc.remaining_seconds -= deduct;
-                deduct = 0;
-              } else {
-                deduct -= pc.remaining_seconds;
-                pc.remaining_seconds = 0;
-              }
-            }
+        if (pc.is_online === 0) {
+          pc.is_online = 1;
+          pc.last_seen = kstNow;
+          pc.last_booted_at = kstNow;
+          logger.info(`[상태 변경] ${pc.name} 온라인 감지 (${currentIp})`);
+          addLog(pc, 'PING', `온라인 감지 (${currentIp})`);
+        } else {
+          pc.is_online = 1;
+          pc.last_seen = kstNow;
+        }
 
-            if (deduct > 0 && pc.bonus_seconds > 0) {
-              pc.bonus_seconds = Math.max(0, pc.bonus_seconds - deduct);
-            }
-
-            const totalRemaining = pc.remaining_seconds + (pc.bonus_seconds || 0);
-
-            if (pc.is_online === 0) {
-              pc.is_online = 1;
-              pc.ip = currentIp;
-              pc.last_seen = kstNow;
-              pc.last_booted_at = kstNow;
-              addLog(pc, 'PING', `Ping 응답 성공 (온라인 감지)`);
-            } else {
-              pc.is_online = 1;
-              pc.ip = currentIp;
-              pc.last_seen = kstNow;
-            }
-
-            // SSH 포트 상태 점검 (Ping 성공 조건 하에서 수행)
-            const sshOk = await checkSshPort(currentIp);
-            if (!sshOk) {
-              // 최초 실패 시에만 디스코드 알림 발송 (도배 방지)
-              if (!pc.ssh_failed) {
-                pc.ssh_failed = true;
-                addLog(pc, 'PING', `Ping은 도달하나 SSH 접속(22번 포트) 실패`);
-                sendDiscordWebhook(webhookUrl, pc.name, currentIp, `Ping 응답은 정상이지만 SSH(Port 22) 응답이 없습니다.`);
-              }
-            } else {
-              pc.ssh_failed = false;
-            }
-
-            if (totalRemaining === 0) {
-              addLog(pc, 'SHUTDOWN', `시간 소진으로 인한 원격 종료 실행`);
-              shutdownPCviaSSH(currentIp, pc.ssh_user, pc.ssh_password, pc);
-            }
-          } else {
-            if (pc.is_online === 1) {
-              addLog(pc, 'PING', `Ping 응답 없음 (오프라인 전환)`);
-            }
-            pc.is_online = 0;
-            pc.ssh_failed = false;
+        const sshOk = await checkSshPort(currentIp);
+        if (!sshOk) {
+          if (!pc.ssh_failed) {
+            pc.ssh_failed = true;
+            logger.warn(`[SSH 실패] ${pc.name} (${currentIp}) 22번 포트 응답 없음`);
+            addLog(pc, 'PING', `Ping은 도달하나 SSH(22) 접속 실패`);
+            sendDiscordWebhook(webhookUrl, pc.name, currentIp, `Ping 응답은 정상이지만 SSH(Port 22) 응답이 없습니다.`);
           }
+        } else {
+          pc.ssh_failed = false;
+        }
 
-          db.write(store);
-        });
-      });
-    } catch (dbErr) {
-      console.error("[Timer Error] DB 작업 에러:", dbErr.message);
+        if (totalRemaining === 0) {
+          logger.info(`[시간 소진] ${pc.name} 원격 종료 명령 전송`);
+          addLog(pc, 'SHUTDOWN', `시간 소진으로 인한 원격 종료`);
+          shutdownPCviaSSH(currentIp, pc.ssh_user, pc.ssh_password, pc);
+        }
+      } else {
+        if (pc.is_online === 1) {
+          logger.info(`[상태 변경] ${pc.name} 오프라인 전환`);
+          addLog(pc, 'PING', `오프라인 전환`);
+        }
+        pc.is_online = 0;
+        pc.ssh_failed = false;
+      }
     }
-  });
-}, 30000);
+
+    db.write(store);
+
+  } catch (dbErr) {
+    logger.error("[Timer Error] DB 작업 에러:", dbErr.message);
+  }
+}
+
+// 1. 서버 시작 시 즉시 1회 실행
+checkNetworkStatus();
+
+// 2. 이후 30초마다 주기적 실행
+setInterval(checkNetworkStatus, 30000);
+
+// Admin API - 목록 조회
+app.get('/api/pcs', checkAuth, (req, res) => {
+  const store = db.read();
+  const rows = store.pcs.map(pc => ({
+    id: pc.id,
+    name: pc.name,
+    ip: pc.ip,
+    mac: pc.mac,
+    ssh_user: pc.ssh_user,
+    remaining_seconds: pc.remaining_seconds,
+    bonus_seconds: pc.bonus_seconds || 0,
+    is_online: pc.is_online,
+    ssh_failed: pc.ssh_failed || false,
+    last_booted_at: pc.last_booted_at
+  }));
+  res.json(rows || []);
+});
 
 // Admin API
 app.post('/api/admin/login', (req, res) => {
@@ -409,23 +612,6 @@ app.get('/api/lan/devices', checkAuth, (req, res) => {
   });
 });
 
-app.get('/api/pcs', checkAuth, (req, res) => {
-  const store = db.read();
-  const rows = store.pcs.map(pc => ({
-    id: pc.id,
-    name: pc.name,
-    ip: pc.ip,
-    mac: pc.mac,
-    ssh_user: pc.ssh_user,
-    remaining_seconds: pc.remaining_seconds,
-    bonus_seconds: pc.bonus_seconds || 0,
-    is_online: pc.is_online,
-    ssh_failed: pc.ssh_failed || false,
-    last_booted_at: pc.last_booted_at
-  }));
-  res.json(rows || []);
-});
-
 app.post('/api/pcs', checkAuth, (req, res) => {
   const { name, ip, mac, ssh_user, ssh_password } = req.body;
   const cleanMac = mac ? mac.trim().toLowerCase() : '';
@@ -452,6 +638,7 @@ app.post('/api/pcs', checkAuth, (req, res) => {
       ssh_password: ssh_password || '',
       remaining_seconds: 0,
       bonus_seconds: 0,
+      deducted_today: false,
       is_online: 0,
       ssh_failed: false,
       last_seen: null,
