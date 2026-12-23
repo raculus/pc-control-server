@@ -32,6 +32,20 @@
 
   <!-- 메인 대시보드 -->
   <div id="dashboard" style="display:none;">
+    <div class="card setting-bar">
+      <div class="setting-info">
+        <div class="setting-title">심야 가속 차감</div>
+        <div class="setting-desc">새벽 00:00~02:00 (1→2배) · 02:00~06:00 (2→3배 점진 가속)</div>
+      </div>
+      <div class="setting-control">
+        <span id="night-accel-multiplier" class="setting-multiplier" style="display:none;"></span>
+        <span id="night-accel-status" class="setting-status on">ON</span>
+        <label class="toggle-switch" aria-label="심야 가속 차감 토글">
+          <input type="checkbox" id="night-accel-toggle" checked onchange="toggleNightAcceleration()">
+          <span class="toggle-slider"></span>
+        </label>
+      </div>
+    </div>
     <div id="pc-grid" class="pc-grid"></div>
   </div>
 
@@ -43,6 +57,10 @@
         <p id="modal-pc-info" class="pc-info"></p>
         
         <div class="card">
+          <div id="modal-effective-banner" class="effective-banner" style="display:none;">
+            <span>실질 사용 가능 시간 (가속 반영): <strong id="modal-effective-time">0시간 0분</strong></span>
+            <span id="modal-multiplier-badge" class="setting-multiplier"></span>
+          </div>
           <div style="display: flex; justify-content: space-around; align-items: center; margin: 15px 0; text-align: center;">
             <div>
               <div style="font-size: 0.85rem; color: #6b7280; margin-bottom: 4px;">사용한 시간</div>

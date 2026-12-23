@@ -6,7 +6,8 @@ const DB_PATH = path.join(__dirname, 'data', 'db.json');
 const defaultData = {
   admin_config: {
     admin_password: 'admin1234',
-    discord_webhook_url: ''
+    discord_webhook_url: '',
+    night_acceleration_enabled: true
   },
   pcs: []
 };

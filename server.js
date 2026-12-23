@@ -38,35 +38,6 @@ const logger = {
   }
 };
 
-// 로그 레벨 정의
-const LOG_LEVELS = { DEBUG: 0, INFO: 1, WARN: 2, ERROR: 3, NONE: 4 };
-
-// 기본 로그 레벨 설정 (환경변수 LOG_LEVEL이 없으면 INFO)
-const CURRENT_LOG_LEVEL = LOG_LEVELS[process.env.LOG_LEVEL?.toUpperCase()] ?? LOG_LEVELS.INFO;
-
-const logger = {
-  debug: (...args) => {
-    if (CURRENT_LOG_LEVEL <= LOG_LEVELS.DEBUG) {
-      console.log(`[${getKSTISOString()}] [DEBUG]`, ...args);
-    }
-  },
-  info: (...args) => {
-    if (CURRENT_LOG_LEVEL <= LOG_LEVELS.INFO) {
-      console.log(`[${getKSTISOString()}] [INFO]`, ...args);
-    }
-  },
-  warn: (...args) => {
-    if (CURRENT_LOG_LEVEL <= LOG_LEVELS.WARN) {
-      console.warn(`[${getKSTISOString()}] [WARN]`, ...args);
-    }
-  },
-  error: (...args) => {
-    if (CURRENT_LOG_LEVEL <= LOG_LEVELS.ERROR) {
-      console.error(`[${getKSTISOString()}] [ERROR]`, ...args);
-    }
-  }
-};
-
 const app = express();
 app.use(express.json());
 app.use(express.urlencoded({ extended: true }));
@@ -81,16 +52,111 @@ const checkAuth = (req, res, next) => {
   else res.status(401).json({ error: '인증 필요' });
 };
 
-function getKSTISOString() {
-  const now = new Date();
-  const kst = new Date(now.getTime() + (9 * 60 * 60 * 1000));
-  return kst.toISOString().replace('T', ' ').substring(0, 19);
+const KST_OFFSET_MS = 9 * 60 * 60 * 1000;
+const REFILL_HOUR_KST = 6; // 오전 6시 (KST)
+const BASE_DEDUCT_SECONDS = 30;
+const NOMINAL_SECONDS_PER_DAY = (2 * 1.5 + 4 * 2.5 + 18 * 1) * 3600; // 00~02(1~2x) + 02~06(2~3x) + 06~24(1x) = 31h
+
+function getKSTDate(nowMs = Date.now(), offsetMs = 0) {
+  return new Date(nowMs + offsetMs + KST_OFFSET_MS);
 }
 
-function getKSTDateString(offsetMs = 0) {
-  const now = new Date(Date.now() + offsetMs);
-  const kst = new Date(now.getTime() + (9 * 60 * 60 * 1000));
-  return kst.toISOString().substring(0, 10); // YYYY-MM-DD
+function getKSTISOString(nowMs = Date.now()) {
+  return getKSTDate(nowMs).toISOString().replace('T', ' ').substring(0, 19);
+}
+
+function getKSTDateString(offsetMs = 0, nowMs = Date.now()) {
+  return getKSTDate(nowMs, offsetMs).toISOString().substring(0, 10); // YYYY-MM-DD
+}
+
+// 오전 6시(KST) 기준 서비스 일자 문자열 (00:00~05:59는 전날 날짜로 계산)
+function getRefillCycleDateString(nowMs = Date.now()) {
+  return getKSTDateString(-(REFILL_HOUR_KST * 60 * 60 * 1000), nowMs);
+}
+
+function getRefillDayOfWeek(nowMs = Date.now()) {
+  return getKSTDate(nowMs, -(REFILL_HOUR_KST * 60 * 60 * 1000)).getUTCDay();
+}
+
+// KST 시간대별 차감 배율
+// - 00:00 ~ 02:00: 1배속 ~ 2배속 점진 증가
+// - 02:00 ~ 06:00(리필): 2배속 ~ 3배속 점진 증가
+// - 그 외 (06:00 ~ 24:00): 1배속
+function getDeductionMultiplier(nowMs = Date.now(), enabled = true) {
+  if (!enabled) return 1;
+  const kst = getKSTDate(nowMs);
+  const secondsOfDay =
+    kst.getUTCHours() * 3600 +
+    kst.getUTCMinutes() * 60 +
+    kst.getUTCSeconds() +
+    kst.getUTCMilliseconds() / 1000;
+
+  if (secondsOfDay >= 0 && secondsOfDay < 2 * 3600) {
+    return 1 + (secondsOfDay / (2 * 3600));
+  }
+
+  if (secondsOfDay >= 2 * 3600 && secondsOfDay < REFILL_HOUR_KST * 3600) {
+    const startSec = 2 * 3600;
+    const endSec = REFILL_HOUR_KST * 3600;
+    const progress = (secondsOfDay - startSec) / (endSec - startSec);
+    return 2 + progress;
+  }
+
+  return 1;
+}
+
+function getDeductionSeconds(baseSeconds = BASE_DEDUCT_SECONDS, nowMs = Date.now(), enabled = true) {
+  return Math.round(baseSeconds * getDeductionMultiplier(nowMs, enabled));
+}
+
+// 가속 영향을 반영해 실제 사용 가능한 남은 시간(초) 계산
+function getEffectiveRemainingSeconds(nominalSeconds, nowMs = Date.now(), enabled = true) {
+  const safeNominal = Math.max(0, Number(nominalSeconds) || 0);
+  if (safeNominal === 0) return 0;
+  if (!enabled) return safeNominal;
+
+  let remaining = safeNominal;
+  let elapsedRealSeconds = 0;
+  let cursorMs = nowMs;
+
+  if (remaining >= NOMINAL_SECONDS_PER_DAY) {
+    const fullDays = Math.floor(remaining / NOMINAL_SECONDS_PER_DAY);
+    elapsedRealSeconds += fullDays * 86400;
+    remaining -= fullDays * NOMINAL_SECONDS_PER_DAY;
+    cursorMs += fullDays * 86400 * 1000;
+  }
+
+  while (remaining > 0) {
+    const stepNominal = getDeductionSeconds(BASE_DEDUCT_SECONDS, cursorMs, true);
+    if (remaining >= stepNominal) {
+      elapsedRealSeconds += BASE_DEDUCT_SECONDS;
+      remaining -= stepNominal;
+      cursorMs += BASE_DEDUCT_SECONDS * 1000;
+    } else {
+      elapsedRealSeconds += Math.max(1, Math.round(BASE_DEDUCT_SECONDS * (remaining / stepNominal)));
+      remaining = 0;
+    }
+  }
+
+  return elapsedRealSeconds;
+}
+
+function getEffectiveTimeSummary(pc, nowMs = Date.now(), enabled = true) {
+  const baseNominal = Math.max(0, pc.remaining_seconds || 0);
+  const bonusNominal = Math.max(0, pc.bonus_seconds || 0);
+  const totalNominal = baseNominal + bonusNominal;
+
+  const effectiveTotal = getEffectiveRemainingSeconds(totalNominal, nowMs, enabled);
+  const effectiveBase = getEffectiveRemainingSeconds(baseNominal, nowMs, enabled);
+  const effectiveBonus = Math.max(0, effectiveTotal - effectiveBase);
+
+  return {
+    nominal_total_seconds: totalNominal,
+    effective_remaining_seconds: effectiveTotal,
+    effective_base_seconds: effectiveBase,
+    effective_bonus_seconds: effectiveBonus,
+    deduction_multiplier: Number(getDeductionMultiplier(nowMs, enabled).toFixed(2))
+  };
 }
 
 // 로그 생성 헬퍼 함수 (최대 50개 보관)
@@ -242,18 +308,21 @@ app.get('/api/client/status-by-mac', (req, res) => {
       return res.status(404).json({ error: '등록되지 않은 PC입니다.' });
     }
 
-    const totalRemaining = pc.remaining_seconds + (pc.bonus_seconds || 0);
-    const totalMinutes = Math.floor(totalRemaining / 60);
+    const nightAccelerationEnabled = data.admin_config?.night_acceleration_enabled !== false;
+    const summary = getEffectiveTimeSummary(pc, Date.now(), nightAccelerationEnabled);
+    const effectiveMinutes = Math.floor(summary.effective_remaining_seconds / 60);
 
     res.json({
       id: pc.id,
       name: pc.name,
-      remaining_seconds: totalRemaining,
+      remaining_seconds: summary.effective_remaining_seconds,
       bonus_seconds: pc.bonus_seconds || 0,
-      total_remaining_seconds: totalRemaining,
-      hours: Math.floor(totalMinutes / 60),
-      minutes: totalMinutes % 60,
-      should_shutdown: totalRemaining <= 0,
+      total_remaining_seconds: summary.effective_remaining_seconds,
+      nominal_remaining_seconds: summary.nominal_total_seconds,
+      deduction_multiplier: summary.deduction_multiplier,
+      hours: Math.floor(effectiveMinutes / 60),
+      minutes: effectiveMinutes % 60,
+      should_shutdown: summary.nominal_total_seconds <= 0,
       last_booted_at: pc.last_booted_at
     });
   } catch (err) {
@@ -299,53 +368,78 @@ function shutdownPCviaSSH(ip, user, password, pc) {
   });
 }
 
-// 날짜 변경 감지, 하루 미차감 알림 및 자정 리필
-let lastRefillDate = getKSTDateString();
-setInterval(() => {
-  const currentDate = getKSTDateString();
-  if (currentDate !== lastRefillDate) {
-    const finishedDate = lastRefillDate;
-    lastRefillDate = currentDate;
+// 오전 6시(KST) 기준 일자 변경 감지, 하루 미차감 알림 및 제공시간 리셋/제공
+let lastRefillDate = null;
 
-    try {
-      const store = db.read();
-      const webhookUrl = store.admin_config ? store.admin_config.discord_webhook_url : '';
-      const currentDayOfWeek = new Date(Date.now() + (9 * 60 * 60 * 1000)).getUTCDay();
-
-      store.pcs.forEach((pc) => {
-        if (!pc.deducted_today) {
-          logger.info(`[일일 미차감 알림] ${pc.name} (${finishedDate}) 사용 시간 차감 이력 없음`);
-          addLog(pc, 'TIME_CHANGE', `[${finishedDate}] 하루 동안 사용 시간 차감 없음`);
-          sendDiscordWebhook(
-            webhookUrl,
-            pc.name,
-            pc.ip,
-            `${finishedDate} 하루 동안 사용 시간이 한 번도 차감되지 않았습니다.`,
-            {
-              content: '**[알림] 일일 사용 시간 미차감 안내**',
-              color: 3447003 // Blue
-            }
-          );
-        }
-
-        // 다음 날을 위해 차감 여부 플래그 초기화
-        pc.deducted_today = false;
-
-        if (pc.schedules && Array.isArray(pc.schedules)) {
-          const todaySchedule = pc.schedules.find(s => s.day_of_week === currentDayOfWeek);
-          if (todaySchedule) {
-            pc.remaining_seconds = todaySchedule.default_minutes * 60;
-            addLog(pc, 'TIME_CHANGE', `[자정 리필] 기본 시간 ${todaySchedule.default_minutes}분 설정`);
-          }
-        }
-      });
-
-      db.write(store);
-    } catch (err) {
-      console.error("[Refill Error]", err.message);
-    }
+function checkDailyRefill(nowMs = Date.now()) {
+  const currentCycleDate = getRefillCycleDateString(nowMs);
+  if (lastRefillDate === currentCycleDate) {
+    return false;
   }
-}, 60000);
+
+  try {
+    const store = db.read();
+    if (!store.admin_config) store.admin_config = {};
+
+    const storedRefillDate = store.admin_config.last_refill_date;
+    if (!storedRefillDate) {
+      store.admin_config.last_refill_date = currentCycleDate;
+      lastRefillDate = currentCycleDate;
+      db.write(store);
+      return false;
+    }
+
+    if (storedRefillDate === currentCycleDate) {
+      lastRefillDate = currentCycleDate;
+      return false;
+    }
+
+    const finishedDate = storedRefillDate;
+    const webhookUrl = store.admin_config.discord_webhook_url || '';
+    const currentDayOfWeek = getRefillDayOfWeek(nowMs);
+
+    store.pcs.forEach((pc) => {
+      if (!pc.deducted_today) {
+        logger.info(`[일일 미차감 알림] ${pc.name} (${finishedDate}) 사용 시간 차감 이력 없음`);
+        addLog(pc, 'TIME_CHANGE', `[${finishedDate}] 하루 동안 사용 시간 차감 없음`);
+        sendDiscordWebhook(
+          webhookUrl,
+          pc.name,
+          pc.ip,
+          `${finishedDate} 하루 동안 사용 시간이 한 번도 차감되지 않았습니다.`,
+          {
+            content: '**[알림] 일일 사용 시간 미차감 안내**',
+            color: 3447003 // Blue
+          }
+        );
+      }
+
+      // 다음 날을 위해 차감 여부 플래그 초기화
+      pc.deducted_today = false;
+
+      const todaySchedule = Array.isArray(pc.schedules)
+        ? pc.schedules.find(s => s.day_of_week === currentDayOfWeek)
+        : null;
+
+      if (todaySchedule) {
+        pc.remaining_seconds = todaySchedule.default_minutes * 60;
+        addLog(pc, 'TIME_CHANGE', `[오전 6시 리필] 기본 시간 ${todaySchedule.default_minutes}분 설정`);
+      } else {
+        pc.remaining_seconds = 0;
+        addLog(pc, 'TIME_CHANGE', `[오전 6시 리셋] 기본 시간 0분 초기화`);
+      }
+    });
+
+    store.admin_config.last_refill_date = currentCycleDate;
+    lastRefillDate = currentCycleDate;
+    db.write(store);
+    logger.info(`[오전 6시 리필 완료] 기준일: ${currentCycleDate}`);
+    return true;
+  } catch (err) {
+    logger.error('[Refill Error]', err.message);
+    return false;
+  }
+}
 
 // /proc/net/arp 파일 직접 읽기 (리눅스 커널 ARP 캐시 최우선 조회)
 function getArpTable() {
@@ -378,9 +472,6 @@ function getArpTable() {
     exec('arp -a', (err, stdout) => {
       if (err || !stdout) return resolve(new Map());
 
-      const arpMap = new Map();
-      const lines = stdout.split('\n');
-      const ipMacRegex = /((?:\d{1,3}\.){3}\d{1,3})\s+([0-9a-fa-f]{2}[:-][0-9a-fa-f]{2}[:-][0-9a-fa-f]{2}[:-][0-9a-fa-f]{2}[:-][0-9a-fa-f]{2}[:-][0-9a-fa-f]{2})/i;
       const arpMap = new Map();
       const lines = stdout.split('\n');
       const ipMacRegex = /((?:\d{1,3}\.){3}\d{1,3})\s+([0-9a-fa-f]{2}[:-][0-9a-fa-f]{2}[:-][0-9a-fa-f]{2}[:-][0-9a-fa-f]{2}[:-][0-9a-fa-f]{2}[:-][0-9a-fa-f]{2})/i;
@@ -423,11 +514,17 @@ function pingHost(ip) {
   });
 }
 
+let isNetworkCheckRunning = false;
+
 // 네트워크 스캔 및 상태 점검 메인 함수
 async function checkNetworkStatus() {
+  if (isNetworkCheckRunning) return;
+  isNetworkCheckRunning = true;
   logger.debug("=== 네트워크 MAC 스캔 및 상태 점검 시작 ===");
 
   try {
+    checkDailyRefill();
+
     const store = db.read();
     const webhookUrl = store.admin_config ? store.admin_config.discord_webhook_url : '';
     const detectedSubnet = detectSubnetPrefix('192.168.1');
@@ -460,10 +557,14 @@ async function checkNetworkStatus() {
         isOnline = false;
       }
 
-      const kstNow = getKSTISOString();
+      const tickNowMs = Date.now();
+      const kstNow = getKSTISOString(tickNowMs);
+      const nightAccelerationEnabled = store.admin_config?.night_acceleration_enabled !== false;
+      const deductMultiplier = getDeductionMultiplier(tickNowMs, nightAccelerationEnabled);
+      const baseDeduct = getDeductionSeconds(BASE_DEDUCT_SECONDS, tickNowMs, nightAccelerationEnabled);
 
       if (isOnline) {
-        let deduct = 30;
+        let deduct = baseDeduct;
         let actuallyDeducted = 0;
 
         if (pc.remaining_seconds > 0) {
@@ -486,21 +587,11 @@ async function checkNetworkStatus() {
 
         if (actuallyDeducted > 0) {
           pc.deducted_today = true;
+          logger.debug(`[시간 차감] ${pc.name}: ${actuallyDeducted}초 차감 (${deductMultiplier}x)`);
         }
 
         const totalRemaining = pc.remaining_seconds + (pc.bonus_seconds || 0);
-        const totalRemaining = pc.remaining_seconds + (pc.bonus_seconds || 0);
 
-        if (pc.is_online === 0) {
-          pc.is_online = 1;
-          pc.last_seen = kstNow;
-          pc.last_booted_at = kstNow;
-          logger.info(`[상태 변경] ${pc.name} 온라인 감지 (${currentIp})`);
-          addLog(pc, 'PING', `온라인 감지 (${currentIp})`);
-        } else {
-          pc.is_online = 1;
-          pc.last_seen = kstNow;
-        }
         if (pc.is_online === 0) {
           pc.is_online = 1;
           pc.last_seen = kstNow;
@@ -523,32 +614,7 @@ async function checkNetworkStatus() {
         } else {
           pc.ssh_failed = false;
         }
-        const sshOk = await checkSshPort(currentIp);
-        if (!sshOk) {
-          if (!pc.ssh_failed) {
-            pc.ssh_failed = true;
-            logger.warn(`[SSH 실패] ${pc.name} (${currentIp}) 22번 포트 응답 없음`);
-            addLog(pc, 'PING', `Ping은 도달하나 SSH(22) 접속 실패`);
-            sendDiscordWebhook(webhookUrl, pc.name, currentIp, `Ping 응답은 정상이지만 SSH(Port 22) 응답이 없습니다.`);
-          }
-        } else {
-          pc.ssh_failed = false;
-        }
 
-        if (totalRemaining === 0) {
-          logger.info(`[시간 소진] ${pc.name} 원격 종료 명령 전송`);
-          addLog(pc, 'SHUTDOWN', `시간 소진으로 인한 원격 종료`);
-          shutdownPCviaSSH(currentIp, pc.ssh_user, pc.ssh_password, pc);
-        }
-      } else {
-        if (pc.is_online === 1) {
-          logger.info(`[상태 변경] ${pc.name} 오프라인 전환`);
-          addLog(pc, 'PING', `오프라인 전환`);
-        }
-        pc.is_online = 0;
-        pc.ssh_failed = false;
-      }
-    }
         if (totalRemaining === 0) {
           logger.info(`[시간 소진] ${pc.name} 원격 종료 명령 전송`);
           addLog(pc, 'SHUTDOWN', `시간 소진으로 인한 원격 종료`);
@@ -568,30 +634,44 @@ async function checkNetworkStatus() {
 
   } catch (dbErr) {
     logger.error("[Timer Error] DB 작업 에러:", dbErr.message);
+  } finally {
+    isNetworkCheckRunning = false;
   }
 }
 
-// 1. 서버 시작 시 즉시 1회 실행
-checkNetworkStatus();
+if (require.main === module) {
+  // 1. 서버 시작 시 즉시 1회 실행
+  checkNetworkStatus();
 
-// 2. 이후 30초마다 주기적 실행
-setInterval(checkNetworkStatus, 30000);
+  // 2. 이후 30초마다 주기적 실행
+  setInterval(checkNetworkStatus, 30000);
+}
 
 // Admin API - 목록 조회
 app.get('/api/pcs', checkAuth, (req, res) => {
   const store = db.read();
-  const rows = store.pcs.map(pc => ({
-    id: pc.id,
-    name: pc.name,
-    ip: pc.ip,
-    mac: pc.mac,
-    ssh_user: pc.ssh_user,
-    remaining_seconds: pc.remaining_seconds,
-    bonus_seconds: pc.bonus_seconds || 0,
-    is_online: pc.is_online,
-    ssh_failed: pc.ssh_failed || false,
-    last_booted_at: pc.last_booted_at
-  }));
+  const nowMs = Date.now();
+  const nightAccelerationEnabled = store.admin_config?.night_acceleration_enabled !== false;
+
+  const rows = store.pcs.map(pc => {
+    const summary = getEffectiveTimeSummary(pc, nowMs, nightAccelerationEnabled);
+    return {
+      id: pc.id,
+      name: pc.name,
+      ip: pc.ip,
+      mac: pc.mac,
+      ssh_user: pc.ssh_user,
+      remaining_seconds: pc.remaining_seconds,
+      bonus_seconds: pc.bonus_seconds || 0,
+      effective_remaining_seconds: summary.effective_remaining_seconds,
+      effective_base_seconds: summary.effective_base_seconds,
+      effective_bonus_seconds: summary.effective_bonus_seconds,
+      deduction_multiplier: summary.deduction_multiplier,
+      is_online: pc.is_online,
+      ssh_failed: pc.ssh_failed || false,
+      last_booted_at: pc.last_booted_at
+    };
+  });
   res.json(rows || []);
 });
 
@@ -632,6 +712,34 @@ app.post('/api/admin/webhook', checkAuth, (req, res) => {
   store.admin_config.discord_webhook_url = discord_webhook_url || '';
   db.write(store);
   res.json({ success: true });
+});
+
+// 관리자 기능 설정 조회 및 저장 API
+app.get('/api/admin/settings', checkAuth, (req, res) => {
+  const store = db.read();
+  const enabled = store.admin_config?.night_acceleration_enabled !== false;
+  res.json({
+    night_acceleration_enabled: enabled,
+    current_multiplier: Number(getDeductionMultiplier(Date.now(), enabled).toFixed(2))
+  });
+});
+
+app.post('/api/admin/settings', checkAuth, (req, res) => {
+  const { night_acceleration_enabled } = req.body;
+  if (typeof night_acceleration_enabled !== 'boolean') {
+    return res.status(400).json({ success: false, message: '올바른 설정 값이 아닙니다.' });
+  }
+
+  const store = db.read();
+  if (!store.admin_config) store.admin_config = {};
+  store.admin_config.night_acceleration_enabled = night_acceleration_enabled;
+  db.write(store);
+  logger.info(`[설정 변경] 심야 가속 차감 ${night_acceleration_enabled ? '활성화' : '비활성화'}`);
+  res.json({
+    success: true,
+    night_acceleration_enabled,
+    current_multiplier: Number(getDeductionMultiplier(Date.now(), night_acceleration_enabled).toFixed(2))
+  });
 });
 
 // LAN ARP 탐색
@@ -731,8 +839,21 @@ app.get('/api/pcs/:id', checkAuth, (req, res) => {
 
   if (!pc) return res.status(404).json({ error: 'PC를 찾을 수 없습니다.' });
 
+  const nightAccelerationEnabled = store.admin_config?.night_acceleration_enabled !== false;
+  const summary = getEffectiveTimeSummary(pc, Date.now(), nightAccelerationEnabled);
   const { schedules, logs, ...pcData } = pc;
-  res.json({ pc: pcData, schedules: schedules || [], logs: logs || [] });
+
+  res.json({
+    pc: {
+      ...pcData,
+      effective_remaining_seconds: summary.effective_remaining_seconds,
+      effective_base_seconds: summary.effective_base_seconds,
+      effective_bonus_seconds: summary.effective_bonus_seconds,
+      deduction_multiplier: summary.deduction_multiplier
+    },
+    schedules: schedules || [],
+    logs: logs || []
+  });
 });
 
 app.post('/api/pcs/:id/adjust-time', checkAuth, (req, res) => {
@@ -815,6 +936,19 @@ app.delete('/api/pcs/:id', checkAuth, (req, res) => {
 app.use(express.static(path.join(__dirname, 'public')));
 
 const PORT = process.env.PORT || 3000;
-app.listen(PORT, '0.0.0.0', () => {
-  console.log(`Server running on port ${PORT}`);
-});
+if (require.main === module) {
+  app.listen(PORT, '0.0.0.0', () => {
+    console.log(`Server running on port ${PORT}`);
+  });
+}
+
+module.exports = {
+  app,
+  checkDailyRefill,
+  getRefillCycleDateString,
+  getRefillDayOfWeek,
+  getDeductionMultiplier,
+  getDeductionSeconds,
+  getEffectiveRemainingSeconds,
+  getEffectiveTimeSummary
+};

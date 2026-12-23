@@ -57,8 +57,12 @@ async function login(pwOverride) {
     document.getElementById('login-section').style.display = 'none';
     document.getElementById('dashboard').style.display = 'block';
     document.getElementById('header-actions').style.display = 'block';
+    loadAdminSettings();
     loadPcs();
-    setInterval(loadPcs, 10000);
+    setInterval(() => {
+      loadAdminSettings();
+      loadPcs();
+    }, 10000);
   } else {
     alert('비밀번호 불일치');
     localStorage.removeItem('admin_password');
@@ -70,6 +74,69 @@ function logout() {
   location.reload();
 }
 
+function formatDurationHM(totalSeconds) {
+  const totalMin = Math.floor(Math.max(0, totalSeconds || 0) / 60);
+  const hours = Math.floor(totalMin / 60);
+  const minutes = totalMin % 60;
+  return `${hours}시간 ${minutes}분`;
+}
+
+function updateNightAccelerationUI(enabled, currentMultiplier = 1) {
+  const toggle = document.getElementById('night-accel-toggle');
+  const status = document.getElementById('night-accel-status');
+  const multiplierBadge = document.getElementById('night-accel-multiplier');
+  if (toggle) toggle.checked = enabled;
+  if (status) {
+    status.innerText = enabled ? 'ON' : 'OFF';
+    status.className = `setting-status ${enabled ? 'on' : 'off'}`;
+  }
+  if (multiplierBadge) {
+    if (enabled && currentMultiplier > 1) {
+      multiplierBadge.innerText = `현재 ${currentMultiplier}배속`;
+      multiplierBadge.style.display = 'inline-block';
+    } else {
+      multiplierBadge.style.display = 'none';
+    }
+  }
+}
+
+async function loadAdminSettings() {
+  try {
+    const res = await fetch('/api/admin/settings');
+    if (!res.ok) return;
+    const data = await res.json();
+    updateNightAccelerationUI(data.night_acceleration_enabled !== false, data.current_multiplier);
+  } catch (err) {
+    console.error('[Settings Load Error]', err);
+  }
+}
+
+async function toggleNightAcceleration() {
+  const toggle = document.getElementById('night-accel-toggle');
+  if (!toggle) return;
+
+  const nextEnabled = toggle.checked;
+  toggle.disabled = true;
+
+  try {
+    const res = await fetch('/api/admin/settings', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ night_acceleration_enabled: nextEnabled })
+    });
+
+    if (!res.ok) throw new Error('설정 저장 실패');
+    const data = await res.json();
+    updateNightAccelerationUI(data.night_acceleration_enabled !== false, data.current_multiplier);
+    loadPcs();
+  } catch (err) {
+    updateNightAccelerationUI(!nextEnabled);
+    alert('심야 가속 차감 설정 변경에 실패했습니다.');
+  } finally {
+    toggle.disabled = false;
+  }
+}
+
 async function loadPcs() {
   const res = await fetch('/api/pcs');
   if (!res.ok) return;
@@ -79,11 +146,9 @@ async function loadPcs() {
   grid.innerHTML = '';
 
   pcs.forEach(pc => {
-    const baseMin = Math.floor(pc.remaining_seconds / 60);
-    const bonusMin = Math.floor((pc.bonus_seconds || 0) / 60);
-    const totalMin = baseMin + bonusMin;
-    const hours = Math.floor(totalMin / 60);
-    const minutes = totalMin % 60;
+    const nominalSeconds = (pc.remaining_seconds || 0) + (pc.bonus_seconds || 0);
+    const effectiveSeconds = pc.effective_remaining_seconds ?? nominalSeconds;
+    const isAccelerated = effectiveSeconds !== nominalSeconds;
 
     let statusText = pc.is_online ? '켜짐' : '꺼짐';
     if (pc.is_online && pc.ssh_failed) {
@@ -91,6 +156,9 @@ async function loadPcs() {
     }
 
     const usedTimeText = calcUsedTime(pc.last_booted_at, pc.is_online);
+    const nominalSubText = isAccelerated
+      ? `<div class="pc-time-sub">기본 기준 ${formatDurationHM(nominalSeconds)}${pc.deduction_multiplier > 1 ? ` · 현재 ${pc.deduction_multiplier}배속` : ' · 가속 예정 반영'}</div>`
+      : '';
 
     const card = document.createElement('div');
     card.className = `pc-card ${pc.is_online ? 'online' : 'offline'} ${pc.ssh_failed ? 'ssh-error' : ''}`;
@@ -98,7 +166,8 @@ async function loadPcs() {
     card.innerHTML = `
       <div class="pc-name"><span class="status-badge"></span>${pc.name}</div>
       <div class="pc-info">상태: ${statusText} | IP: ${pc.ip}</div>
-      <div class="pc-time">남은 시간: ${hours}시간 ${minutes}분</div>
+      <div class="pc-time">남은 시간: ${formatDurationHM(effectiveSeconds)}</div>
+      ${nominalSubText}
       <div class="pc-time" style="margin-top: 6px; text-align: center;">사용 시간: ${usedTimeText}</div>
     `;
     grid.appendChild(card);
@@ -126,15 +195,27 @@ async function openDetailModal(pcId) {
   document.getElementById('modal-pc-name').innerText = pc.name;
   document.getElementById('modal-pc-info').innerText = `IP: ${pc.ip} | MAC: ${pc.mac}`;
 
-  const baseTotalMin = Math.floor((pc.remaining_seconds || 0) / 60);
-  const baseH = Math.floor(baseTotalMin / 60);
-  const baseM = baseTotalMin % 60;
-  document.getElementById('modal-base-time').innerText = `${baseH}시간 ${baseM}분`;
+  const nominalTotal = (pc.remaining_seconds || 0) + (pc.bonus_seconds || 0);
+  const effectiveTotal = pc.effective_remaining_seconds ?? nominalTotal;
+  const effectiveBanner = document.getElementById('modal-effective-banner');
+  if (effectiveBanner) {
+    if (effectiveTotal !== nominalTotal || (pc.deduction_multiplier && pc.deduction_multiplier > 1)) {
+      document.getElementById('modal-effective-time').innerText = formatDurationHM(effectiveTotal);
+      const badge = document.getElementById('modal-multiplier-badge');
+      if (pc.deduction_multiplier && pc.deduction_multiplier > 1) {
+        badge.innerText = `현재 ${pc.deduction_multiplier}배속`;
+        badge.style.display = 'inline-block';
+      } else {
+        badge.style.display = 'none';
+      }
+      effectiveBanner.style.display = 'flex';
+    } else {
+      effectiveBanner.style.display = 'none';
+    }
+  }
 
-  const bonusTotalMin = Math.floor((pc.bonus_seconds || 0) / 60);
-  const bonusH = Math.floor(bonusTotalMin / 60);
-  const bonusM = bonusTotalMin % 60;
-  document.getElementById('modal-bonus-time').innerText = `${bonusH}시간 ${bonusM}분`;
+  document.getElementById('modal-base-time').innerText = formatDurationHM(pc.remaining_seconds || 0);
+  document.getElementById('modal-bonus-time').innerText = formatDurationHM(pc.bonus_seconds || 0);
   document.getElementById('modal-used-time').innerText = calcUsedTime(pc.last_booted_at, pc.is_online);
 
   // 최근 활동 기록 바인딩
